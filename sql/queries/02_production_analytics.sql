@@ -6,7 +6,15 @@
 -- Query 1: Logistics SLA Slippage & Delivery Bottleneck by Brazilian State
 -- Evaluates route performance, actual vs. estimated variance, and SLA breach rate.
 -- -------------------------------------------------------------------------
-WITH state_delivery_metrics AS (
+WITH orders AS (
+    SELECT order_id, customer_id, MAX(actual_delivery_days) AS actual_delivery_days,
+           MAX(estimated_delivery_days) AS estimated_delivery_days,
+           MAX(is_sla_breach) AS is_sla_breach
+    FROM core.fact_order_items
+    WHERE order_status = 'delivered' AND actual_delivery_days IS NOT NULL
+      AND estimated_delivery_days IS NOT NULL AND is_sla_breach IS NOT NULL
+    GROUP BY order_id, customer_id
+), state_delivery_metrics AS (
     SELECT
         c.customer_state,
         COUNT(DISTINCT f.order_id) AS total_orders,
@@ -15,10 +23,9 @@ WITH state_delivery_metrics AS (
         ROUND(AVG(f.actual_delivery_days - f.estimated_delivery_days)::numeric, 1) AS delivery_variance_days,
         SUM(f.is_sla_breach) AS total_sla_breaches,
         ROUND((100.0 * SUM(f.is_sla_breach) / COUNT(DISTINCT f.order_id))::numeric, 2) AS sla_breach_rate_pct
-    FROM core.fact_order_items f
+    FROM orders f
     JOIN core.dim_customers c ON f.customer_id = c.customer_id
-    WHERE f.order_status = 'delivered'
-      AND f.actual_delivery_days IS NOT NULL
+
     GROUP BY c.customer_state
 )
 SELECT
@@ -27,6 +34,7 @@ SELECT
     avg_actual_delivery_days,
     avg_estimated_delivery_days,
     delivery_variance_days,
+    total_sla_breaches,
     sla_breach_rate_pct,
     DENSE_RANK() OVER (ORDER BY sla_breach_rate_pct DESC) AS risk_rank
 FROM state_delivery_metrics
@@ -52,6 +60,10 @@ WITH category_financials AS (
     WHERE f.order_status = 'delivered'
     GROUP BY p.product_category
 )
+ , shares AS (
+    SELECT *, SUM(gross_merchandise_value) OVER () AS all_gmv
+    FROM category_financials
+)
 SELECT
     product_category,
     total_units_sold,
@@ -61,9 +73,9 @@ SELECT
     avg_freight_per_unit,
     freight_to_price_ratio_pct,
     ROUND(
-        (100.0 * gross_merchandise_value / SUM(gross_merchandise_value) OVER ())::numeric, 2
+        (100.0 * gross_merchandise_value / NULLIF(all_gmv,0))::numeric, 2
     ) AS pct_share_of_total_gmv
-FROM category_financials
+FROM shares
 WHERE total_units_sold >= 200
 ORDER BY freight_to_price_ratio_pct DESC
 LIMIT 15;
@@ -98,24 +110,25 @@ cohort_size AS (
     FROM customer_first_purchase
     GROUP BY cohort_month
 ),
-retention_matrix AS (
-    SELECT
-        fp.cohort_month,
-        (EXTRACT(YEAR FROM o.order_month) - EXTRACT(YEAR FROM fp.cohort_month)) * 12 +
-        (EXTRACT(MONTH FROM o.order_month) - EXTRACT(MONTH FROM fp.cohort_month)) AS month_number,
-        COUNT(DISTINCT o.customer_unique_id) AS active_customers
+observed_months AS (
+    SELECT MAX(order_month) AS last_month FROM customer_orders
+), grid AS (
+    SELECT c.*, m.month_number,
+           (c.cohort_month + m.month_number * INTERVAL '1 month')::date AS activity_month
+    FROM cohort_size c CROSS JOIN generate_series(0,4) AS m(month_number)
+    CROSS JOIN observed_months bounds
+    WHERE c.cohort_month BETWEEN DATE '2017-01-01' AND DATE '2017-06-01'
+      AND c.cohort_month + m.month_number * INTERVAL '1 month' < bounds.last_month
+), activity AS (
+    SELECT fp.cohort_month, o.order_month, COUNT(*) AS active_customers
     FROM customer_first_purchase fp
-    JOIN customer_orders o ON fp.customer_unique_id = o.customer_unique_id
-    GROUP BY fp.cohort_month, month_number
+    JOIN customer_orders o USING (customer_unique_id)
+    GROUP BY fp.cohort_month, o.order_month
 )
-SELECT
-    TO_CHAR(rm.cohort_month, 'YYYY-MM') AS cohort,
-    cs.total_cohort_customers AS cohort_size,
-    rm.month_number,
-    rm.active_customers,
-    ROUND((100.0 * rm.active_customers / cs.total_cohort_customers)::numeric, 2) AS retention_rate_pct
-FROM retention_matrix rm
-JOIN cohort_size cs ON rm.cohort_month = cs.cohort_month
-WHERE rm.cohort_month BETWEEN '2017-01-01' AND '2017-06-01'
-  AND rm.month_number BETWEEN 0 AND 4
-ORDER BY rm.cohort_month, rm.month_number;
+SELECT TO_CHAR(g.cohort_month,'YYYY-MM') AS cohort,
+       g.total_cohort_customers AS cohort_size, g.month_number,
+       COALESCE(a.active_customers,0) AS active_customers,
+       ROUND(100.0 * COALESCE(a.active_customers,0) / g.total_cohort_customers,2) AS retention_rate_pct
+FROM grid g LEFT JOIN activity a ON a.cohort_month=g.cohort_month
+    AND a.order_month=g.activity_month
+ORDER BY g.cohort_month,g.month_number;

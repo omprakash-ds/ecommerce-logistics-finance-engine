@@ -1,10 +1,11 @@
+import os
 import streamlit as st
 import pandas as pd
 import plotly.express as px
 from sqlalchemy import create_engine, text
 
 # 1. Database Connection
-DB_URI = "postgresql+psycopg2://admin:admin_password@localhost:5432/olist_analytics"
+DB_URI = os.environ["OLIST_DATABASE_URL"]
 engine = create_engine(DB_URI)
 
 st.set_page_config(page_title="E-Commerce Financial & Logistics Engine", layout="wide")
@@ -16,11 +17,11 @@ st.markdown("Automated warehouse analytics powered by PostgreSQL Star Schema & P
 with engine.connect() as conn:
     total_orders = conn.execute(text("SELECT COUNT(DISTINCT order_id) FROM core.fact_order_items WHERE order_status = 'delivered';")).scalar()
     total_gmv = conn.execute(text("SELECT ROUND(SUM(price)::numeric, 2) FROM core.fact_order_items WHERE order_status = 'delivered';")).scalar()
-    avg_breach_rate = conn.execute(text("SELECT ROUND(100.0 * SUM(is_sla_breach) / COUNT(DISTINCT order_id), 2) FROM core.fact_order_items WHERE order_status = 'delivered';")).scalar()
+    avg_breach_rate = conn.execute(text("SELECT ROUND(100.0 * COUNT(DISTINCT CASE WHEN is_sla_breach=1 THEN order_id END) / COUNT(DISTINCT order_id), 2) FROM core.fact_order_items WHERE order_status = 'delivered' AND actual_delivery_days IS NOT NULL AND estimated_delivery_days IS NOT NULL AND is_sla_breach IS NOT NULL;")).scalar()
 
 kpi1, kpi2, kpi3 = st.columns(3)
 kpi1.metric("Delivered Orders", f"{total_orders:,}")
-kpi2.metric("Gross Merchandise Value (GMV)", f"${total_gmv:,.2f}")
+kpi2.metric("Gross Merchandise Value (GMV)", f"R${total_gmv:,.2f}")
 kpi3.metric("Platform SLA Breach Rate", f"{avg_breach_rate}%")
 
 st.divider()
@@ -32,10 +33,10 @@ with col_left:
     query_sla = """
         SELECT 
             c.customer_state,
-            ROUND((100.0 * SUM(f.is_sla_breach) / COUNT(DISTINCT f.order_id))::numeric, 2) AS sla_breach_rate_pct
+            ROUND((100.0 * COUNT(DISTINCT CASE WHEN f.is_sla_breach=1 THEN f.order_id END) / COUNT(DISTINCT f.order_id))::numeric, 2) AS sla_breach_rate_pct
         FROM core.fact_order_items f
         JOIN core.dim_customers c ON f.customer_id = c.customer_id
-        WHERE f.order_status = 'delivered'
+        WHERE f.order_status = 'delivered' AND f.actual_delivery_days IS NOT NULL AND f.estimated_delivery_days IS NOT NULL AND f.is_sla_breach IS NOT NULL
         GROUP BY c.customer_state
         HAVING COUNT(DISTINCT f.order_id) >= 500
         ORDER BY sla_breach_rate_pct DESC;
